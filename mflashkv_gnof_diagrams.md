@@ -1,6 +1,6 @@
 # MFlashKV 与 GNoF 的 I/O 路径对比图
 
-每个主题各有一张系统架构图和一张时序图，共十张。架构图按机器或部件分区，标出各个组件以及它们之间的交互；时序图表示这些交互的先后顺序。两张图里的编号各自独立，互不对应。图用 Mermaid 绘制，需要支持 Mermaid 的查看器（GitHub、VS Code 的 Mermaid 插件、Typora 等）。
+第 1 到 3 节各有一张系统架构图和一张时序图，第 5 节展开 GPU 的提交阶段，第 6 节展开 NPU 路径上 AIV、UDMA 和 SSD 的交互。架构图按机器或部件分区，标出各个组件以及它们之间的交互；时序图表示这些交互的先后顺序。两张图里的编号各自独立，互不对应。图用 Mermaid 绘制，需要支持 Mermaid 的查看器（GitHub、VS Code 的 Mermaid 插件、Typora 等）。
 
 - **时序图**：灰色底的部分只在建立连接时执行一次，之后不再参与 I/O。
 - **架构图**：灰色组件只在建立连接时工作。虚线表示初始化，细箭头表示控制或命令，粗箭头表示数据流动。
@@ -68,6 +68,7 @@ sequenceDiagram
     autonumber
     participant App as 应用计算 kernel<br/>GPU 显存
     participant Issue as issue kernel<br/>每条链路一个 warp
+    participant Fin as finish kernel<br/>每条链路一个 warp
     participant NIC as 本地网卡<br/>DOCA GPUNetIO
     participant Mem as SSD 主机内存<br/>SQ、CQ、数据槽
     participant SSD as SSD 控制器<br/>doorbell 寄存器
@@ -95,14 +96,14 @@ sequenceDiagram
 
     Note over App: 应用在这里运行其他计算
 
-    App->>Issue: finish_batches
+    App->>Fin: finish_batches
 
     rect rgb(225, 255, 230)
-    Note over Issue,SSD: 完成阶段
-    Issue->>Mem: RDMA READ 读回 CQ
-    Issue->>Mem: RDMA READ 把数据页读进 GPU 显存
-    Issue->>SSD: RDMA WRITE 敲 CQ doorbell
-    Issue-->>App: 每个请求的状态写入 IoStatus
+    Note over Fin,SSD: 完成阶段
+    Fin->>Mem: RDMA READ 读回 CQ
+    Fin->>Mem: RDMA READ 把数据页读进 GPU 显存
+    Fin->>SSD: RDMA WRITE 敲 CQ doorbell
+    Fin-->>App: 每个请求的状态写入 IoStatus
     end
 ```
 
@@ -115,6 +116,7 @@ sequenceDiagram
 - 目标端内核模块和 GPU 路径是同一个，只是改为把队列注册成 URMA 段。
 - SSD、CPU 和 NPU 必须在同一台机器上，NPU 用自己的 UDMA 引擎访问主机内存。
 - 每次传输都要等 UDMA 完成后才进行下一步，提交阶段是串行的。
+- AIV 直接轮询的只有 UDMA 自己的 CQ。NVMe 的 CQ 在主机内存里，由 UDMA 拷进 NPU 显存后再检查，详见第 6 节。
 
 ### 2.1 系统架构图
 
@@ -325,9 +327,11 @@ GNoF 的等待线程在阻塞时会顺手帮忙处理 CQ，所以等待的线程
 | 网络传输 | 网卡做 RDMA | NPU 的 UDMA 引擎 | 网卡做 RDMA |
 | 命令格式 | 直接写 NVMe 命令到远端 SQ | 直接写 NVMe 命令到主机 SQ | 标准 NVMe-oF 命令胶囊 |
 | 提交阶段 | 一串 WQE，只敲一次 doorbell | 三次传输，每次都等完成 | 每批只敲一次 doorbell |
-| 数据如何到达加速器 | SSD 写入目标机数据槽，GPU 再用 RDMA READ 读走 | SSD 写入主机数据槽，NPU 再用 UDMA 读走 | 目标端单边 RDMA 直接写入 GPU 显存 |
-| 完成通知 | GPU 主动读 NVMe 的 CQ | AIV 主动读 NVMe 的 CQ | 目标端发来响应胶囊，GPU 读网卡的 CQ |
-| 等待方式 | `finish` kernel 轮询到本批结束 | 几乎每次传输都轮询到完成 | 无锁查看，批量回收，计数器只增不减 |
+| 数据如何到达加速器 | SSD 写入目标机数据槽，GPU 再用 RDMA READ 读走 | SSD 写入主机数据槽，UDMA 再把数据读进 NPU 显存 | 目标端用单边 RDMA WRITE 写入 GPU 显存 |
+| 直接轮询的 CQ | 本地网卡的 CQ | UDMA 引擎的 CQ | 本地网卡的 CQ |
+| 完成通知 | GPU 用 RDMA READ 把 NVMe 的 CQ 读进显存，再检查副本 | UDMA 把 NVMe 的 CQ 拷进 NPU 显存，AIV 再检查副本 | 目标端发来响应胶囊，GPU 读网卡的 CQ |
+| CQ doorbell | 用 RDMA WRITE 敲 SSD 的 CQ doorbell | AIV 让 UDMA 敲 SSD 的 CQ doorbell，自己直接敲 UDMA 的 CQ doorbell | 论文没有专门说明 |
+| 等待方式 | `finish` kernel 轮询到本批结束 | 每一步都轮询 UDMA 的 CQ，只有读数据页是整组等一次 | 无锁查看，批量回收，计数器只增不减 |
 | 客户端 CPU | 建立连接 | 建立连接 | 建立连接，加一个保活线程 |
 | 目标端 CPU | 不在 I/O 路径上 | 不在 I/O 路径上 | 处理每一个请求 |
 | 目标端软件 | 专有内核模块，独占 SSD | 同左 | 不加修改的 SPDK |
@@ -339,7 +343,7 @@ GNoF 的等待线程在阻塞时会顺手帮忙处理 CQ，所以等待的线程
 ### 主要差别
 
 - **改进的位置不同**：MFlashKV 改的是目标端，用专有模块替掉 CPU，让加速器直接操作 NVMe 队列。GNoF 改的是客户端的提交和完成方式，目标端沿用标准 NVMe-oF。
-- **数据跳数不同**：MFlashKV 的数据先落到目标机的内存，再由加速器搬走；GNoF 的数据由目标端直接写进 GPU 显存，少一次中转。
+- **数据搬运的方向不同**：两者读数据时都要经过目标机的内存。MFlashKV 由 GPU 用 RDMA READ 把数据从数据槽拉回显存；GNoF 的目标端是 SPDK，由它用 RDMA WRITE 把数据推进 GPU 显存。两者都不经过客户端的主机内存。
 - **部署代价不同**：GNoF 接任何 SPDK 目标都能用。MFlashKV 要求特定厂商的 SSD，并且加载模块后 Linux 不能再使用这块盘。
 - **轮询开销的处理不同**：GNoF 用合并 doorbell 和批量回收把 GPU 占用降到约 1%。MFlashKV 的 GPU 路径靠拆分提交和完成、按批处理来减少占用；NPU 路径的每次传输都要等待，开销主要取决于同机访问的低延迟。
 
@@ -505,3 +509,182 @@ RC 的顺序保证只约束目标端网卡的处理顺序，没有覆盖第一�
 在很多机器上，连续两个 WRITE 很可能不会出问题，因为网卡按顺序发出 PCIe 写入，命令数据通常会先到内存。但这取决于 PCIe 拓扑：两笔写入可能停在路径上不同位置的缓冲区里，而 SSD 的读取请求走的是另一条路。RDMA 规范和 PCIe 规范都没有对这种跨路径的先后给出保证。
 
 回读的作用是把这种依赖平台的隐式顺序，换成有一次明确确认的顺序。读响应回来，说明命令数据已经写到了可被读回的位置，doorbell 在这之后才发出。它比连续两个 WRITE 更可靠，但 SSD 最终能否取到数据，仍然取决于平台的 PCIe 行为。
+
+---
+
+## 6. NPU 路径上 AIV、UDMA 和 SSD 的交互
+
+第 2 节把 UDMA 画成一个整体，这一节把它展开。AIV 的读写指令只能访问 NPU 显存，主机内存里的所有东西都要靠 UDMA 引擎去访问。因此 NPU 路径上有两层队列，每层都有自己的 SQ、CQ 和 doorbell。
+
+### 6.1 两层队列
+
+| | 第一层，UDMA 的队列 | 第二层，NVMe 的队列 |
+|---|---|---|
+| 位置 | NPU 显存，doorbell 是 UDMA 引擎的寄存器 | 主机内存，doorbell 是 SSD 的寄存器 |
+| SQ 里放什么 | 搬运请求，每条 64 字节，写明读写方向、远端地址、本地地址和长度 | NVMe 命令，每条 64 字节 |
+| CQ 里放什么 | 搬运请求的完成项 | NVMe 命令的完成项 |
+| 谁写 SQ | AIV 直接写 | UDMA 按搬运请求写入 |
+| 谁敲 SQ doorbell | AIV 直接写 | UDMA 去写 |
+| 谁读 CQ | AIV 直接轮询 | UDMA 拷到 NPU 显存，AIV 检查副本 |
+| 谁敲 CQ doorbell | AIV 每取走一条完成项就写一次 | AIV 让 UDMA 去写，每批请求一次 |
+
+第二层队列对 AIV 来说是够不着的。AIV 每要读写一次主机内存，都要在第一层队列上发起一次传输，并等 UDMA 的 CQ 出现完成项。
+
+### 6.2 系统架构图
+
+```mermaid
+flowchart LR
+    subgraph SG1["NPU"]
+        APP["应用<br/>ACL stream"]
+        SUB["提交 kernel<br/>每条链路一个 AIV"]
+        FIN["完成 kernel<br/>每条链路一个 AIV"]
+        UQ["NPU 显存<br/>UDMA 的 SQ 和 CQ"]
+        LOC["NPU 显存<br/>命令暂存、CQ 副本、数据页、IoStatus"]
+        UDMA["UDMA 引擎"]
+    end
+    subgraph SG2["主机，与 NPU 在同一台机器"]
+        EP["CPU 侧的 URMA 端点<br/>导出 5 个区域"]
+        MEM["主机内存<br/>SQ、CQ、数据槽"]
+        DB["SSD 的 doorbell 寄存器<br/>SQ 和 CQ 各一个"]
+        SSD["SSD 控制器<br/>DMA 引擎"]
+    end
+
+    APP -->|"1 submit_batches"| SUB
+    SUB -->|"2 准备好 NVMe 命令"| LOC
+    SUB -->|"3 把搬运请求写进 UDMA 的 SQ"| UQ
+    SUB -->|"4 敲 UDMA 的 SQ doorbell"| UDMA
+    UDMA -->|"5 从 SQ 取出搬运请求"| UQ
+    UDMA -->|"6 按请求访问导出的区域"| EP
+    EP -->|"把命令写入 SQ"| MEM
+    EP -->|"写 SQ doorbell"| DB
+    DB -->|"7 通知取命令"| SSD
+    SSD -->|"8 读取 SQ 中的命令"| MEM
+    SSD ==>|"9 数据 DMA 到数据槽，并写 CQ"| MEM
+    UDMA -->|"10 写完成项"| UQ
+    SUB -->|"11 轮询 UDMA 的 CQ"| UQ
+    APP -->|"12 finish_batches"| FIN
+    FIN -->|"13 写搬运请求并敲 UDMA 的 SQ doorbell"| UDMA
+    UDMA ==>|"14 把 CQ 和数据页拷进显存"| LOC
+    FIN -->|"15 检查 CQ 副本"| LOC
+    FIN -->|"16 写搬运请求，让 UDMA 敲 CQ doorbell"| UDMA
+    FIN -->|"17 写入每个请求的 IoStatus"| LOC
+    LOC -->|"18 应用读取结果"| APP
+```
+
+图中的第 3 到 5 步、第 10 步和第 11 步是一轮完整的 UDMA 传输。提交阶段要重复三轮，完成阶段重复的次数更多。
+
+### 6.3 时序图：提交阶段
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Sub as 提交 kernel<br/>AIV
+    participant UQ as UDMA 的 SQ 和 CQ<br/>NPU 显存
+    participant UDMA as UDMA 引擎
+    participant Mem as 主机内存<br/>SQ
+    participant DB as SSD 的 doorbell 寄存器
+
+    Note over Sub,DB: 第一步，把一批 NVMe 命令写入 SQ
+    Sub->>UQ: 在显存里准备好命令，再把搬运请求写进 UDMA 的 SQ
+    Sub->>UDMA: 敲 UDMA 的 SQ doorbell
+    UDMA->>UQ: 取出搬运请求
+    UDMA->>Mem: 把命令写入 NVMe 的 SQ
+    UDMA->>UQ: 写一条完成项
+    loop 直到完成项的归属位翻转，最多读 100 万次
+        Sub->>UQ: 读 UDMA 的 CQ
+    end
+    Sub->>UDMA: 写 UDMA 的 CQ doorbell
+
+    Note over Sub,Mem: 第二步，回读 SQ，同样是一次完整的传输
+    Sub->>UDMA: 敲 UDMA 的 SQ doorbell
+    UDMA->>Mem: 读出 SQ 的一个字
+    UDMA->>UQ: 写一条完成项
+    Sub->>UQ: 轮询 UDMA 的 CQ
+    Sub->>UDMA: 写 UDMA 的 CQ doorbell
+
+    Note over Sub,DB: 第三步，敲 SQ doorbell，同样是一次完整的传输
+    Sub->>UDMA: 敲 UDMA 的 SQ doorbell
+    UDMA->>DB: 写 SQ doorbell
+    UDMA->>UQ: 写一条完成项
+    Sub->>UQ: 轮询 UDMA 的 CQ
+    Sub->>UDMA: 写 UDMA 的 CQ doorbell
+    Note over Sub,DB: 提交阶段结束，全程没有等待 SSD
+```
+
+三轮传输之间是串行的，上一轮的完成项取走之后才发起下一轮。GPU 路径把这三个操作连成一串 WQE 交给网卡，这里没有这样做。
+
+### 6.4 时序图：完成阶段
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Fin as 完成 kernel<br/>AIV
+    participant Loc as NPU 显存<br/>CQ 副本、数据页、IoStatus
+    participant UDMA as UDMA 引擎
+    participant Mem as 主机内存<br/>CQ、数据槽
+    participant DB as SSD 的 doorbell 寄存器
+
+    loop 副本里还有没取走的完成项时重读，未就绪的次数最多 max_polls 次
+        Fin->>UDMA: 写搬运请求，读一段 NVMe 的 CQ，敲 UDMA 的 SQ doorbell
+        UDMA->>Mem: 读 CQ
+        UDMA->>Loc: 把完成项拷到 CQ 副本
+        Fin->>UDMA: 轮询 UDMA 的 CQ，取走后写 CQ doorbell
+        Fin->>Loc: 检查副本的阶段位、命令号和状态码
+    end
+    alt 读操作
+        Fin->>UDMA: 一次写多个搬运请求读数据页，只有最后一个请求完成通知
+        UDMA->>Mem: 读数据槽
+        UDMA->>Loc: 数据页写入请求指定的地址
+        Fin->>UDMA: 整组只轮询一次
+    else 写操作
+        Note over Fin,Loc: 不搬数据，数据在提交阶段已经写进数据槽
+    end
+    Fin->>UDMA: 写搬运请求，敲 SSD 的 CQ doorbell
+    UDMA->>DB: 写 CQ doorbell
+    Fin->>UDMA: 轮询 UDMA 的 CQ
+    Fin->>Loc: 每个请求的状态写入 IoStatus
+    Note over Fin,Mem: 重读次数用完仍有未完成的请求时，链路被标记为故障
+```
+
+AIV 等待的对象始终是 UDMA 的 CQ。SSD 是否处理完命令，是从拷回显存的 CQ 副本里看出来的。
+
+### 6.5 时序图：写操作的提交阶段
+
+写操作要把数据搬过去之后才能发命令，所以提交阶段比读操作多一步。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Sub as 提交 kernel<br/>AIV
+    participant Loc as NPU 显存<br/>数据页、命令暂存
+    participant UDMA as UDMA 引擎
+    participant Mem as 主机内存<br/>数据槽、SQ
+    participant DB as SSD 的 doorbell 寄存器
+
+    loop 对这一批里的每个请求，各等一次完成
+        Sub->>UDMA: 写搬运请求，把一页数据写到对应的数据槽
+        UDMA->>Mem: 读显存里的数据页，写入数据槽
+        Sub->>Sub: 轮询 UDMA 的 CQ，确认这一页写完
+    end
+    Sub->>Loc: 构造 NVMe 写命令，数据地址指向数据槽
+    Sub->>UDMA: 把命令写入 SQ，回读 SQ，敲 SQ doorbell
+    UDMA->>Mem: 命令写入 SQ
+    UDMA->>DB: 写 SQ doorbell
+    Note over Sub,DB: 这三步各自是一次完整的传输，和读操作相同
+    Note over Mem: SSD 取到写命令后，从数据槽取数据，写入闪存
+```
+
+数据和命令经过的是同一个 UDMA 引擎、同一段顺序执行，数据页全部写完之后命令才写入 SQ，所以 SSD 取到命令时数据已经在数据槽里。
+
+### 6.6 两边的 CQ doorbell 对照
+
+两条路径都要敲两种 CQ doorbell，区别只在写法。
+
+| | MFlashKV GPU 路径 | MFlashKV NPU 路径 |
+|---|---|---|
+| 被轮询的 CQ | 本地网卡的 CQ | UDMA 引擎的 CQ |
+| 取走完成项后更新引擎 | 调用 DOCA 接口更新 doorbell record | 用 `st_dev` 指令直接写 UDMA 的 CQ doorbell |
+| NVMe 的 CQ 怎么读 | RDMA READ 读进显存的 `nvme_cq_snapshot` | UDMA 拷进显存的 `snapshot` |
+| SSD 的 CQ doorbell 怎么敲 | 一个 RDMA WRITE 的 WQE，和读 CQ 一起下发 | 一次单独的 UDMA 传输，等它完成 |
+
+SSD 的 CQ doorbell 告诉 SSD 已经取走了多少条完成项，SSD 据此判断哪些 CQ 表项可以复用。完成项是否到来靠每条完成项里的阶段位判断，不靠 doorbell。

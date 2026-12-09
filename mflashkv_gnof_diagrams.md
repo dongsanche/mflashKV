@@ -1,8 +1,9 @@
 # MFlashKV 与 GNoF 的 I/O 路径对比图
 
-三张时序图分别表示 MFlashKV 的 GPU 路径、MFlashKV 的 NPU 路径和 GNoF，第 5 节另有三张图表示 GPU 提交阶段的顺序保证。图用 Mermaid 绘制，需要支持 Mermaid 的查看器（GitHub、VS Code 的 Mermaid 插件、Typora 等）。
+每个主题各有一张系统架构图和一张时序图，共十张。架构图按机器或部件分区，标出各个组件以及它们之间的交互；时序图表示这些交互的先后顺序。两张图里的编号各自独立，互不对应。图用 Mermaid 绘制，需要支持 Mermaid 的查看器（GitHub、VS Code 的 Mermaid 插件、Typora 等）。
 
-图中灰色底的部分只在建立连接时执行一次，之后不再参与 I/O。
+- **时序图**：灰色底的部分只在建立连接时执行一次，之后不再参与 I/O。
+- **架构图**：灰色组件只在建立连接时工作。虚线表示初始化，细箭头表示控制或命令，粗箭头表示数据流动。
 
 ---
 
@@ -11,6 +12,56 @@
 - CPU 只在目标端做初始化，数据路径上没有任何 CPU 参与。
 - GPU 上有两个 kernel：`issue` 负责提交，`finish` 负责完成。两者之间应用可以运行其他计算。
 - SSD 可以在另一台机器上，通过 RoCEv2 访问。
+
+### 1.1 系统架构图
+
+```mermaid
+flowchart LR
+    subgraph SG1["服务节点，GPU 所在机器"]
+        CCPU["客户端 CPU<br/>建立连接"]
+        APP["应用计算 kernel"]
+        ISSUE["issue kernel<br/>每条链路一个 warp"]
+        FIN["finish kernel<br/>每条链路一个 warp"]
+        HBM["GPU 显存<br/>命令暂存、数据页、IoStatus"]
+        NIC["本地网卡<br/>DOCA GPUNetIO"]
+    end
+    NET(("RoCEv2 网络"))
+    subgraph SG2["存储节点，SSD 所在机器"]
+        TNIC["目标端网卡"]
+        TCPU["目标端 CPU<br/>内核模块，只做初始化"]
+        MEM["主机内存<br/>SQ、CQ、数据槽"]
+        DB["SSD 的 doorbell 寄存器"]
+        SSD["SSD 控制器<br/>DMA 引擎"]
+    end
+
+    classDef init fill:#eeeeee,stroke:#999999,color:#333333
+    class CCPU,TCPU init
+
+    CCPU -.->|"初始化，建立队列对"| NIC
+    TCPU -.->|"初始化，创建队列并注册内存区域"| MEM
+
+    APP -->|"1 submit_batches"| ISSUE
+    ISSUE -->|"2 写好一串 WQE，敲一次网卡 doorbell"| NIC
+    NIC -->|"3 RDMA WRITE，命令写入 SQ"| TNIC
+    TNIC -->|"4 PCIe 写入"| MEM
+    NIC -->|"5 RDMA READ，回读 SQ"| TNIC
+    NIC -->|"6 带 fence 的 RDMA WRITE，敲 SQ doorbell"| TNIC
+    TNIC -->|"7 PCIe 写 doorbell"| DB
+    DB -->|"8 通知取命令"| SSD
+    SSD -->|"9 读取 SQ 中的命令"| MEM
+    SSD ==>|"10 数据 DMA 到数据槽，并写 CQ"| MEM
+    APP -->|"11 finish_batches"| FIN
+    FIN -->|"12 写好一串 WQE，敲一次网卡 doorbell"| NIC
+    NIC -->|"13 RDMA READ，读回 CQ 和数据页"| TNIC
+    TNIC ==>|"14 数据进入 GPU 显存"| HBM
+    NIC -->|"15 RDMA WRITE，敲 CQ doorbell"| TNIC
+    FIN -->|"16 写入每个请求的 IoStatus"| HBM
+    HBM -->|"17 应用读取结果"| APP
+```
+
+架构图中的编号表示一次读取的先后顺序。第 3 到 7 步由本地网卡依次执行，GPU 不参与等待；第 10 步由 SSD 独立完成。
+
+### 1.2 时序图
 
 ```mermaid
 sequenceDiagram
@@ -64,6 +115,51 @@ sequenceDiagram
 - 目标端内核模块和 GPU 路径是同一个，只是改为把队列注册成 URMA 段。
 - SSD、CPU 和 NPU 必须在同一台机器上，NPU 用自己的 UDMA 引擎访问主机内存。
 - 每次传输都要等 UDMA 完成后才进行下一步，提交阶段是串行的。
+
+### 2.1 系统架构图
+
+```mermaid
+flowchart LR
+    subgraph SG1["NPU"]
+        APP["应用<br/>ACL stream"]
+        SUB["提交 kernel<br/>每条链路一个 AIV"]
+        FIN["完成 kernel<br/>每条链路一个 AIV"]
+        HBM["NPU 显存<br/>命令暂存、数据页、IoStatus"]
+        UDMA["UDMA 引擎"]
+    end
+    subgraph SG2["主机，与 NPU 在同一台机器"]
+        CPU["主机 CPU<br/>open_link，只做初始化"]
+        URMA["CPU 侧的 URMA 端点<br/>导出 SQ、CQ、doorbell、数据槽"]
+        MEM["主机内存<br/>SQ、CQ、数据槽"]
+        DB["SSD 的 doorbell 寄存器"]
+        SSD["SSD 控制器<br/>DMA 引擎"]
+    end
+
+    classDef init fill:#eeeeee,stroke:#999999,color:#333333
+    class CPU init
+
+    CPU -.->|"初始化"| URMA
+    CPU -.->|"初始化，创建 UDMA 队列并导入端点"| UDMA
+
+    APP -->|"1 submit_batches"| SUB
+    SUB -->|"2 写请求，把命令写到 SQ，等待完成"| UDMA
+    SUB -->|"3 写请求，回读 SQ，等待完成"| UDMA
+    SUB -->|"4 写请求，敲 SQ doorbell，等待完成"| UDMA
+    UDMA -->|"命令写入 SQ"| MEM
+    UDMA -->|"写 doorbell"| DB
+    DB -->|"5 通知取命令"| SSD
+    SSD -->|"6 读取 SQ 中的命令"| MEM
+    SSD ==>|"7 数据 DMA 到数据槽，并写 CQ"| MEM
+    APP -->|"8 finish_batches"| FIN
+    FIN -->|"9 读 CQ，未就绪就重读"| UDMA
+    FIN -->|"10 读成功请求的数据页，整组等待一次"| UDMA
+    UDMA ==>|"数据进入 NPU 显存"| HBM
+    FIN -->|"11 敲 CQ doorbell，等待完成"| UDMA
+    FIN -->|"12 写入每个请求的 IoStatus"| HBM
+    HBM -->|"13 应用读取结果"| APP
+```
+
+### 2.2 时序图
 
 ```mermaid
 sequenceDiagram
@@ -123,6 +219,52 @@ sequenceDiagram
 - GPU 线程自己构造标准 NVMe-oF 命令，目标端是不加修改的 SPDK。
 - 数据由目标端单边 RDMA 直接写进 GPU 显存，不经过客户端主机内存。
 - 目标端的 CPU 仍然要处理每一个请求。
+
+### 3.1 系统架构图
+
+```mermaid
+flowchart LR
+    subgraph SG1["GPU 客户端节点"]
+        CPU["客户端主机 CPU<br/>控制面，加一个保活线程"]
+        APP["应用线程"]
+        PC["GPU 页缓存<br/>gnof_pc"]
+        ENG["设备 I/O 引擎<br/>GPU 线程"]
+        HBM["GPU 显存<br/>已注册的缓冲池"]
+        NIC["本地 mlx5 网卡<br/>SQ、CQ、doorbell 映射给 GPU"]
+    end
+    NET(("RDMA 网络"))
+    subgraph SG2["存储目标节点"]
+        TNIC["目标端网卡"]
+        SPDK["SPDK NVMe-oF 目标<br/>目标端 CPU 处理每个请求"]
+        SSD["SSD"]
+    end
+
+    classDef init fill:#eeeeee,stroke:#999999,color:#333333
+    class CPU init
+
+    CPU -.->|"初始化，建立连接并注册显存"| NIC
+    CPU -.->|"初始化，建立管理队列"| SPDK
+
+    APP -->|"1 gnof_pc_fetch"| PC
+    PC -->|"2 缓存未命中，提交读取"| ENG
+    ENG -->|"3 写命令胶囊和 WQE，每批敲一次 doorbell"| NIC
+    NIC -->|"4 RDMA SEND，命令胶囊"| TNIC
+    TNIC -->|"5 转交命令"| SPDK
+    SPDK -->|"6 NVMe 命令"| SSD
+    SSD ==>|"7 数据就绪"| SPDK
+    SPDK -->|"8 单边 RDMA WRITE"| TNIC
+    TNIC ==>|"数据直接进入 GPU 显存"| HBM
+    SPDK -->|"9 RDMA SEND，16 字节响应胶囊"| TNIC
+    TNIC -->|"响应进入网卡的 CQ"| NIC
+    NIC -->|"10 完成项可读"| ENG
+    ENG -->|"11 无锁查看，加锁后批量回收，更新槽位计数器"| APP
+    APP -->|"12 gnof_wait"| ENG
+    PC -->|"缓存命中时直接返回"| APP
+```
+
+架构图中的第 5 到 9 步都由目标端 CPU 参与。
+
+### 3.2 时序图
 
 ```mermaid
 sequenceDiagram
@@ -218,7 +360,30 @@ GPU 提交一批命令时经过的组件如下：
 
 ### 5.1 直接写 doorbell 的问题
 
-只有两笔 RDMA WRITE 时，目标端网卡按顺序处理它们，但两笔数据离开网卡后走的路径不同。下面是可能出问题的一种时序。
+只有两笔 RDMA WRITE 时，目标端网卡按顺序处理它们，但两笔数据离开网卡后走的路径不同。下面两张图表示可能出问题的情况。
+
+#### 系统架构图
+
+```mermaid
+flowchart TB
+    NIC["本地网卡<br/>发送端"]
+    TNIC["目标端网卡<br/>响应端"]
+    MEM["目标机内存<br/>SQ"]
+    DB["SSD 的 doorbell 寄存器"]
+    DMA["SSD 的 DMA 引擎"]
+
+    NIC -->|"1 RDMA WRITE，命令"| TNIC
+    NIC -->|"2 RDMA WRITE，doorbell"| TNIC
+    TNIC -->|"3 PCIe 写入命令数据"| MEM
+    TNIC -->|"4 PCIe 写 doorbell"| DB
+    DB -->|"5 通知取命令"| DMA
+    DMA -->|"6 读取 SQ"| MEM
+    MEM -.->|"可能读到还没更新的内容"| DMA
+```
+
+图中第 3 步和第 4 步离开目标端网卡后不再有顺序保证。
+
+#### 时序图
 
 ```mermaid
 sequenceDiagram
@@ -248,6 +413,33 @@ sequenceDiagram
 如果只给 doorbell 那个 WQE 加 fence 而不插入回读，时序和上面完全一样。fence 只让网卡等待前面的 RDMA READ，这里没有 READ，所以它不起作用。
 
 ### 5.2 实际的做法：回读加 fence
+
+#### 系统架构图
+
+```mermaid
+flowchart TB
+    NIC["本地网卡<br/>发送端"]
+    TNIC["目标端网卡<br/>响应端"]
+    MEM["目标机内存<br/>SQ"]
+    DB["SSD 的 doorbell 寄存器"]
+    DMA["SSD 的 DMA 引擎"]
+
+    NIC -->|"1 RDMA WRITE，命令"| TNIC
+    TNIC -->|"2 PCIe 写入命令数据"| MEM
+    NIC -->|"3 RDMA READ，回读同一地址"| TNIC
+    TNIC -->|"4 PCIe 读"| MEM
+    MEM -.->|"5 返回新数据"| TNIC
+    TNIC -.->|"6 READ 响应"| NIC
+    NIC -->|"7 带 fence 的 RDMA WRITE，doorbell"| TNIC
+    TNIC -->|"8 PCIe 写 doorbell"| DB
+    DB -->|"9 通知取命令"| DMA
+    DMA -->|"10 读取 SQ"| MEM
+    MEM ==>|"读到完整的命令"| DMA
+```
+
+图中第 7 步一定发生在第 6 步之后，因为 doorbell 那个 WQE 带 fence。
+
+#### 时序图
 
 ```mermaid
 sequenceDiagram

@@ -1,6 +1,6 @@
 # MFlashKV 与 GNoF 的 I/O 路径对比图
 
-三张时序图分别表示 MFlashKV 的 GPU 路径、MFlashKV 的 NPU 路径和 GNoF。图用 Mermaid 绘制，需要支持 Mermaid 的查看器（GitHub、VS Code 的 Mermaid 插件、Typora 等）。
+三张时序图分别表示 MFlashKV 的 GPU 路径、MFlashKV 的 NPU 路径和 GNoF，第 5 节另有三张图表示 GPU 提交阶段的顺序保证。图用 Mermaid 绘制，需要支持 Mermaid 的查看器（GitHub、VS Code 的 Mermaid 插件、Typora 等）。
 
 图中灰色底的部分只在建立连接时执行一次，之后不再参与 I/O。
 
@@ -200,3 +200,116 @@ GNoF 的等待线程在阻塞时会顺手帮忙处理 CQ，所以等待的线程
 - **数据跳数不同**：MFlashKV 的数据先落到目标机的内存，再由加速器搬走；GNoF 的数据由目标端直接写进 GPU 显存，少一次中转。
 - **部署代价不同**：GNoF 接任何 SPDK 目标都能用。MFlashKV 要求特定厂商的 SSD，并且加载模块后 Linux 不能再使用这块盘。
 - **轮询开销的处理不同**：GNoF 用合并 doorbell 和批量回收把 GPU 占用降到约 1%。MFlashKV 的 GPU 路径靠拆分提交和完成、按批处理来减少占用；NPU 路径的每次传输都要等待，开销主要取决于同机访问的低延迟。
+
+---
+
+## 5. GPU 提交阶段各组件的交互
+
+GPU 提交一批命令时经过的组件如下：
+
+| 组件 | 在提交阶段的职责 |
+|---|---|
+| GPU 上的 warp | 写好三个 WQE，敲一次网卡的 doorbell，然后返回 |
+| 本地网卡（发送端） | 按 WQE 的要求发出 RDMA 请求，并执行 fence |
+| 目标端网卡（响应端） | 按顺序处理请求，对目标机做 PCIe 读写 |
+| 目标机内存里的 SQ | 存放 NVMe 命令，由 SSD 自己来取 |
+| SSD 的 doorbell 寄存器 | 一旦被写入，SSD 就去 SQ 取命令 |
+| SSD 的 DMA 引擎 | 读取 SQ 中的命令 |
+
+### 5.1 直接写 doorbell 的问题
+
+只有两笔 RDMA WRITE 时，目标端网卡按顺序处理它们，但两笔数据离开网卡后走的路径不同。下面是可能出问题的一种时序。
+
+```mermaid
+sequenceDiagram
+    participant GPU as GPU warp
+    participant NIC as 本地网卡<br/>发送端
+    participant TNIC as 目标端网卡<br/>响应端
+    participant MEM as 目标机内存<br/>SQ
+    participant SSD as SSD 控制器<br/>doorbell 寄存器
+    participant DMA as SSD 的 DMA 引擎
+
+    GPU->>NIC: WQE 1，写命令到 SQ
+    GPU->>NIC: WQE 2，写 doorbell
+    GPU->>NIC: 敲一次网卡 doorbell
+
+    NIC->>TNIC: RDMA WRITE，命令
+    TNIC->>MEM: PCIe 写入命令数据
+    NIC->>TNIC: RDMA WRITE，doorbell
+    TNIC->>SSD: PCIe 写 doorbell
+
+    Note over MEM,DMA: 两笔写入走不同路径，生效的先后没有保证
+    SSD->>DMA: doorbell 生效，去取命令
+    DMA->>MEM: 读取 SQ
+    MEM-->>DMA: 可能读到还没更新的内容
+    Note over DMA: SSD 执行到错误或旧的命令
+```
+
+如果只给 doorbell 那个 WQE 加 fence 而不插入回读，时序和上面完全一样。fence 只让网卡等待前面的 RDMA READ，这里没有 READ，所以它不起作用。
+
+### 5.2 实际的做法：回读加 fence
+
+```mermaid
+sequenceDiagram
+    participant GPU as GPU warp
+    participant NIC as 本地网卡<br/>发送端
+    participant TNIC as 目标端网卡<br/>响应端
+    participant MEM as 目标机内存<br/>SQ
+    participant SSD as SSD 控制器<br/>doorbell 寄存器
+    participant DMA as SSD 的 DMA 引擎
+
+    GPU->>NIC: WQE 1，写命令到 SQ
+    GPU->>NIC: WQE 2，回读 SQ 中刚写的位置
+    GPU->>NIC: WQE 3，写 doorbell，带 fence
+    GPU->>NIC: 敲一次网卡 doorbell
+
+    rect rgb(225, 239, 255)
+    Note over NIC,MEM: 第一步，RC 本身保证 WRITE 先于 READ
+    NIC->>TNIC: RDMA WRITE，命令
+    TNIC->>MEM: PCIe 写入命令数据
+    NIC->>TNIC: RDMA READ，回读
+    TNIC->>MEM: PCIe 读同一个地址
+    MEM-->>TNIC: 返回新数据
+    TNIC-->>NIC: READ 响应
+    end
+
+    rect rgb(255, 240, 220)
+    Note over NIC: 第二步，fence 起作用<br/>收到 READ 响应后才发出 doorbell
+    NIC->>TNIC: RDMA WRITE，doorbell
+    TNIC->>SSD: PCIe 写 doorbell
+    end
+
+    SSD->>DMA: doorbell 生效，去取命令
+    DMA->>MEM: 读取 SQ
+    MEM-->>DMA: 读到完整的命令
+```
+
+两个机制各管一步：
+
+- **回读**：READ 排在命令写入之后，目标端网卡必须先处理完写入再处理 READ。它的响应回到本地网卡，说明命令数据已经写入目标机。
+- **fence**：doorbell 的 WRITE 排在 READ 之后。发送端网卡本来可以把它提前到 READ 之前发出，fence 禁止了这种调换。
+
+### 5.3 相邻请求的顺序保证
+
+| 相邻的一对 | 发送端 | 目标端网卡 | 需要的处理 |
+|---|---|---|---|
+| WRITE 之后 READ | 不会调换 | 按顺序处理，READ 能读到新数据 | 不需要 |
+| READ 之后 WRITE | 没有 fence 时可以调换 | 按顺序处理 | WRITE 带 fence |
+| WRITE 之后 WRITE | 不会调换 | 按顺序处理 | 不需要，但不保证第三方看到的顺序 |
+
+这些保证描述的都是目标端网卡的视角。SSD 能否取到已经写入的命令，取决于平台 PCIe 的排序行为。
+
+### 5.4 为什么连续两个 WRITE 不够
+
+同一条 RC 队列上连续两个 WRITE 是保序的：目标端网卡先处理命令写入，再处理 doorbell 写入。对普通的内存写入来说这就够了，因为第一笔数据已经写进内存，之后任何读取都能得到新数据。
+
+MFlashKV 的情况不同。doorbell 写入的不是内存，而是 SSD 的一个寄存器，它写入之后会触发另一个设备去读内存，也就是 SSD 的 DMA 引擎去取命令。这里需要保证先后的是下面两件事：
+
+- SSD 能读到内存里的命令数据。
+- SSD 看到 doorbell 被写入。
+
+RC 的顺序保证只约束目标端网卡的处理顺序，没有覆盖第一件事。命令数据从网卡到内存、doorbell 从网卡到 SSD、SSD 的取命令请求从 SSD 到内存，走的是三条不同的路径，RDMA 规范没有对这三条路径之间的先后做出承诺。
+
+在很多机器上，连续两个 WRITE 很可能不会出问题，因为网卡按顺序发出 PCIe 写入，命令数据通常会先到内存。但这取决于 PCIe 拓扑：两笔写入可能停在路径上不同位置的缓冲区里，而 SSD 的读取请求走的是另一条路。RDMA 规范和 PCIe 规范都没有对这种跨路径的先后给出保证。
+
+回读的作用是把这种依赖平台的隐式顺序，换成有一次明确确认的顺序。读响应回来，说明命令数据已经写到了可被读回的位置，doorbell 在这之后才发出。它比连续两个 WRITE 更可靠，但 SSD 最终能否取到数据，仍然取决于平台的 PCIe 行为。
